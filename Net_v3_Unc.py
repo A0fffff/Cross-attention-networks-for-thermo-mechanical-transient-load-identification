@@ -11,12 +11,13 @@ import argparse
 import csv
 import itertools
 import json
+import time
 from pathlib import Path
 
 import numpy as np
 import pandas as pd
 import torch
-from scipy.optimize import differential_evolution
+from scipy.optimize import differential_evolution, minimize
 
 from Net_v3_Attention import BPPointNet
 
@@ -132,6 +133,157 @@ def estimate_bounds(case_dir: Path, checkpoint: Path, bounds,
     return lower, upper, nominal, diagnostics
 
 
+def validate_bounds_against_reference(
+    case_dir: Path,
+    checkpoint: Path,
+    bounds,
+    lower: np.ndarray,
+    upper: np.ndarray,
+    nominal: np.ndarray,
+    grid_size: int = 51,
+    num_mc: int = 1000,
+    num_starts: int = 10,
+    seed: int = 123,
+):
+    strain = read_features(case_dir / "strains.txt", 20)
+    thermal = read_features(case_dir / "Thermal_Coefs.txt", 3)
+
+    saved = torch.load(checkpoint, map_location="cpu", weights_only=True)
+    model = BPPointNet(**saved["architecture"])
+    model.load_state_dict(saved["model_state_dict"])
+    model.eval()
+    stats = saved["normalization"]
+
+    x = (strain - stats["x_mean"]) / stats["x_std"]
+    z1 = (thermal - stats["z1_mean"]) / stats["z1_std"]
+    z2_mean, z2_std = stats["z2_mean"], stats["z2_std"]
+    y_mean, y_std = stats["y_mean"], stats["y_std"]
+    num_steps = len(x)
+
+    # 1. Dense 2D grid reference
+    k1_grid = np.linspace(bounds[0][0], bounds[0]
+                          [1], grid_size, dtype=np.float32)
+    k2_grid = np.linspace(bounds[1][0], bounds[1]
+                          [1], grid_size, dtype=np.float32)
+    K1, K2 = np.meshgrid(k1_grid, k2_grid)
+    grid_np = np.column_stack((K1.ravel(), K2.ravel()))
+    z2_grid = (torch.from_numpy(grid_np) - z2_mean) / z2_std
+    num_grid = len(grid_np)
+
+    # 2. Monte Carlo samples for surrogate enclosure test
+    rng = np.random.default_rng(seed)
+    mc_np = np.column_stack((
+        rng.uniform(bounds[0][0], bounds[0][1], size=num_mc),
+        rng.uniform(bounds[1][0], bounds[1][1], size=num_mc),
+    )).astype(np.float32)
+    z2_mc = (torch.from_numpy(mc_np) - z2_mean) / z2_std
+
+    # 3. Random initial points for Multi-start L-BFGS-B
+    init_points = np.column_stack((
+        rng.uniform(bounds[0][0], bounds[0][1], size=num_starts),
+        rng.uniform(bounds[1][0], bounds[1][1], size=num_starts),
+    ))
+
+    ref_lower = np.empty(num_steps, dtype=float)
+    ref_upper = np.empty(num_steps, dtype=float)
+    ms_lower = np.empty(num_steps, dtype=float)
+    ms_upper = np.empty(num_steps, dtype=float)
+    enclosed_count = 0
+    tol = 1e-5
+
+    def obj_and_grad(eta_np, direction, xi, z1i):
+        eta_t = torch.tensor(eta_np, dtype=torch.float32, requires_grad=True)
+        z2_t = (eta_t.unsqueeze(0) - z2_mean) / z2_std
+        val = (model(xi, z1i, z2_t) * y_std + y_mean).squeeze()
+        loss = direction * val
+        loss.backward()
+        return float(loss.detach().item()), eta_t.grad.detach().numpy().astype(np.float64)
+
+    t_ms = time.perf_counter()
+    for i in range(num_steps):
+        xi = x[i:i + 1]
+        z1i = z1[i:i + 1]
+
+        with torch.no_grad():
+            pred_g = (model(xi.expand(num_grid, -1), z1i.expand(num_grid, -1), z2_grid)
+                      * y_std + y_mean).squeeze(-1).numpy().astype(float)
+            ref_lower[i] = float(np.min(pred_g))
+            ref_upper[i] = float(np.max(pred_g))
+
+            pred_m = (model(xi.expand(num_mc, -1), z1i.expand(num_mc, -1), z2_mc)
+                      * y_std + y_mean).squeeze(-1).numpy().astype(float)
+            enclosed_count += int(np.sum((pred_m >=
+                                  lower[i] - tol) & (pred_m <= upper[i] + tol)))
+
+        # Multi-start L-BFGS-B (min & max)
+        best_min, best_max = float("inf"), float("-inf")
+        for x0 in init_points:
+            r_min = minimize(obj_and_grad, x0, args=(1.0, xi, z1i),
+                             method="L-BFGS-B", jac=True, bounds=bounds)
+            r_max = minimize(obj_and_grad, x0, args=(-1.0, xi, z1i),
+                             method="L-BFGS-B", jac=True, bounds=bounds)
+            best_min = min(best_min, float(r_min.fun))
+            best_max = max(best_max, float(-r_max.fun))
+        ms_lower[i] = best_min
+        ms_upper[i] = best_max
+    ms_elapsed_sec = time.perf_counter() - t_ms
+
+    target_path = case_dir / "F_data.txt"
+    if target_path.exists():
+        real_values = np.loadtxt(target_path).reshape(-1)
+        amp = float(np.max(real_values) - np.min(real_values))
+        gt_cov_raw = float(np.mean((real_values >= lower) &
+                           (real_values <= upper)) * 100.0)
+        shift = float(nominal[0])
+        gt_cov_shifted = float(
+            np.mean((real_values >= lower - shift) &
+                    (real_values <= upper - shift)) * 100.0
+        )
+    else:
+        amp = float(np.max(ref_upper) - np.min(ref_lower))
+        gt_cov_raw = gt_cov_shifted = float("nan")
+
+    de_aver_wid = float(np.mean(upper - lower) / amp * 100.0)
+    ref_aver_wid = float(np.mean(ref_upper - ref_lower) / amp * 100.0)
+    ms_aver_wid = float(np.mean(ms_upper - ms_lower) / amp * 100.0)
+    max_dev_vs_ref = float(
+        max(np.max(np.abs(upper - ref_upper)),
+            np.max(np.abs(lower - ref_lower))) / amp * 100.0
+    )
+    max_dev_vs_ms = float(
+        max(np.max(np.abs(upper - ms_upper)),
+            np.max(np.abs(lower - ms_lower))) / amp * 100.0
+    )
+    surrogate_enclosure_rate = float(
+        enclosed_count / (num_steps * num_mc) * 100.0)
+
+    metrics = {
+        "grid_size": grid_size,
+        "num_grid_points": num_grid,
+        "num_mc_samples": num_mc,
+        "num_multistart_inits": num_starts,
+        "multistart_elapsed_sec": ms_elapsed_sec,
+        "de_aver_wid_pct": de_aver_wid,
+        "multistart_aver_wid_pct": ms_aver_wid,
+        "ref_aver_wid_pct": ref_aver_wid,
+        "max_bound_dev_vs_ref_pct": max_dev_vs_ref,
+        "max_bound_dev_vs_multistart_pct": max_dev_vs_ms,
+        "surrogate_enclosure_rate_pct": surrogate_enclosure_rate,
+        "ground_truth_coverage_raw_pct": gt_cov_raw,
+        "ground_truth_coverage_shifted_pct": gt_cov_shifted,
+    }
+    print("----- Interval Reliability Validation -----")
+    print(f"DE + L-BFGS-B AverWid (%):         {de_aver_wid:.4f}")
+    print(f"Multi-start L-BFGS-B AverWid (%):  {ms_aver_wid:.4f}")
+    print(f"Dense Grid Ref AverWid (%):        {ref_aver_wid:.4f}")
+    print(f"Max Bound Dev vs Grid Ref (%):     {max_dev_vs_ref:.4f}")
+    print(f"Max Bound Dev vs Multi-start (%):  {max_dev_vs_ms:.4f}")
+    print(f"Surrogate Enclosure Rate (%):      {surrogate_enclosure_rate:.4f}")
+    print(f"Ground-Truth Coverage raw (%):     {gt_cov_raw:.4f}")
+    print(f"Ground-Truth Coverage shifted (%): {gt_cov_shifted:.4f}")
+    return metrics
+
+
 def save_nominal_statistics_preview(lower, upper, nominal, checkpoint,
                                     output_dir: Path, stem: str):
     """Compare nominal-statistic rescalings without replacing model bounds.
@@ -219,9 +371,17 @@ def main():
             args.tol <= 0 or args.maxiter <= 0):
         parser.error("Invalid bounds or differential-evolution settings")
     case_dir = args.project / "testdata" / str(args.case)
+
+    t0 = time.perf_counter()
     lower, upper, nominal, diagnostics = estimate_bounds(
         case_dir, args.checkpoint, bounds, args.popsize, args.tol,
         args.maxiter, args.seed)
+    elapsed_sec = time.perf_counter() - t0
+    print(f"Interval bound computation time: {elapsed_sec:.2f} s "
+          f"({elapsed_sec / len(lower) * 1000:.2f} ms/step)")
+
+    val_metrics = validate_bounds_against_reference(
+        case_dir, args.checkpoint, bounds, lower, upper, nominal)
 
     args.output_dir.mkdir(parents=True, exist_ok=True)
     stem = f"MHCA_UQ_case{args.case}"
@@ -249,6 +409,7 @@ def main():
                 "all_searches_successful": all(
                     d["minimum_success"] and d["maximum_success"]
                     for d in diagnostics),
+                "validation": val_metrics,
                 "diagnostics": diagnostics}
     json_path = args.output_dir / f"{stem}_metadata.json"
     json_path.write_text(json.dumps(metadata, indent=2), encoding="utf-8")
